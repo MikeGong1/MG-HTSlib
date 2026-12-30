@@ -90,6 +90,15 @@ This option processes text files as if they were binary content,
 ignoring the location of newlines.  This also restores the behaviour
 for text files to bgzip version 1.15 and earlier.
 .TP
+.BI "--tabix " "bed|vcf"
+Compress a single sorted BED or VCF and construct a matching tabix index
+in the same pass. Use one thread and a new named output with
+.BR -o .
+The index is written to the output name with
+.B .tbi
+appended. Standard input is supported. This option cannot be combined
+with GZI or rebgzip options. A failed run may leave incomplete output.
+.TP
 .BI "-b, --offset " INT
 Decompress to standard output from virtual file position (0-based uncompressed
 offset).

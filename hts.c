@@ -2451,6 +2451,11 @@ static inline int insert_to_l(lidx_t *l, int64_t _beg, int64_t _end, uint64_t of
     hts_pos_t beg, end;
     beg = _beg >> min_shift;
     end = (_end - 1) >> min_shift;
+    // hts_idx_push rejects out-of-order starts. Every earlier window
+    // at or beyond this start and below l->n was covered by the record
+    // that set the previous maximum end. Only new windows need work.
+    if (end < l->n) return 0;
+    if (beg < l->n) beg = l->n;
     if (l->m < end + 1) {
         size_t new_m = l->m * 2 > end + 1 ? l->m * 2 : end + 1;
         uint64_t *new_offset;
@@ -2945,7 +2950,7 @@ int hts_idx_save(const hts_idx_t *idx, const char *fn, int fmt)
     return ret;
 }
 
-static int hts_idx_write_out(const hts_idx_t *idx, BGZF *fp, int fmt)
+int hts_idx_write_out(const hts_idx_t *idx, BGZF *fp, int fmt)
 {
     #define check(ret) if ((ret) < 0) return -1
 

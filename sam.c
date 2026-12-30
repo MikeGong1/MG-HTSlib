@@ -507,14 +507,20 @@ bam1_t *bam_dup1(const bam1_t *bsrc)
     return bdst;
 }
 
-static void bam_cigar2rqlens(int n_cigar, const uint32_t *cigar,
+#if HTS_COMPILER_HAS(__always_inline__) || HTS_GCC_AT_LEAST(4,0)
+__attribute__((always_inline))
+#endif
+static inline void bam_cigar2rqlens(int n_cigar, const void *cigar,
                              hts_pos_t *rlen, hts_pos_t *qlen)
 {
     int k;
     *rlen = *qlen = 0;
     for (k = 0; k < n_cigar; ++k) {
-        int type = bam_cigar_type(bam_cigar_op(cigar[k]));
-        int len = bam_cigar_oplen(cigar[k]);
+        // In a BGZF block the CIGAR may not have natural alignment.
+        uint32_t c;
+        memcpy(&c, (const uint8_t *)cigar + 4*(size_t)k, sizeof c);
+        int type = bam_cigar_type(bam_cigar_op(c));
+        int len = bam_cigar_oplen(c);
         if (type & 1) *qlen += len;
         if (type & 2) *rlen += len;
     }
@@ -805,7 +811,15 @@ static int fixup_missing_qname_nul(bam1_t *b) {
  * Note a second interface that returns a bam pointer instead would avoid bam_copy1
  * in multi-threaded handling.  This may be worth considering for htslib2.
  */
-int bam_read1(BGZF *fp, bam1_t *b)
+typedef struct {
+    const char *qname;
+    hts_pos_t end;
+} index_record_t;
+
+#if HTS_COMPILER_HAS(__always_inline__) || HTS_GCC_AT_LEAST(4,0)
+__attribute__((always_inline))
+#endif
+static inline int bam_read_record(BGZF *fp, bam1_t *b, index_record_t *idx)
 {
     bam1_core_t *c = &b->core;
     int32_t block_len, ret, i;
@@ -850,6 +864,25 @@ int bam_read1(BGZF *fp, bam1_t *b)
     if (((uint64_t) c->n_cigar << 2) + c->l_qname + c->l_extranul
         + (((uint64_t) c->l_qseq + 1) >> 1) + c->l_qseq > (uint64_t) new_l_data)
         return -4;
+    int t2c = 0;
+    const void *cigar;
+    const char *name;
+    // Indexing needs only the core and CIGAR. The block remains live
+    // through hts_idx_push, including any QNAME in an error message.
+    // Use the ordinary decoder for long CIGARs, repaired names, records
+    // that reach a block edge, and big-endian conversion.
+    if (idx && !fp->is_be && block_len - 32 < fp->block_length - fp->block_offset) {
+        const uint8_t *p = (uint8_t *)fp->uncompressed_block + fp->block_offset;
+        if (p[c->l_qname-1] == 0 &&
+            (!c->n_cigar || le_to_u32(p+c->l_qname) !=
+             (((uint32_t)c->l_qseq << BAM_CIGAR_SHIFT) | BAM_CSOFT_CLIP))) {
+            name = (const char *)p;
+            cigar = p + c->l_qname;
+            fp->block_offset += block_len - 32;
+            fp->uncompressed_address += block_len - 32;
+            goto validate;
+        }
+    }
     if (realloc_bam_data(b, new_l_data) < 0) return -4;
     b->l_data = new_l_data;
 
@@ -864,26 +897,38 @@ int bam_read1(BGZF *fp, bam1_t *b)
         return -4;
     if (fp->is_be) swap_data(c, b->l_data, b->data, 0);
 
-    int t2c = bam_tag2cigar(b, 0, 0);
+    t2c = bam_tag2cigar(b, 0, 0);
     if (t2c < 0)
         return -4;
+    name = bam_get_qname(b);
+    cigar = bam_get_cigar(b);
 
-    // TODO: consider making this conditional
+ validate:
+    if (idx) {
+        idx->qname = name;
+        idx->end = c->pos + 1;
+    }
     if (c->n_cigar > 0) { // recompute "bin" and check CIGAR-qlen consistency
         hts_pos_t rlen, qlen;
-        bam_cigar2rqlens(c->n_cigar, bam_get_cigar(b), &rlen, &qlen);
+        bam_cigar2rqlens(c->n_cigar, cigar, &rlen, &qlen);
         if ((b->core.flag & BAM_FUNMAP) || rlen == 0) rlen = 1;
-        b->core.bin = hts_reg2bin(b->core.pos, b->core.pos + rlen, 14, 5);
+        if (idx) idx->end = c->pos + rlen;
+        else c->bin = hts_reg2bin(c->pos, c->pos + rlen, 14, 5);
         // Sanity check for broken CIGAR alignments
         if (t2c == 0 && c->l_qseq > 0 &&
             !(c->flag & BAM_FUNMAP) && qlen != c->l_qseq) {
-            hts_log_error("CIGAR and query sequence lengths differ for %s",
-                    bam_get_qname(b));
+            hts_log(HTS_LOG_ERROR, "bam_read1",
+                    "CIGAR and query sequence lengths differ for %s", name);
             return -4;
         }
     }
 
     return 4 + block_len;
+}
+
+int bam_read1(BGZF *fp, bam1_t *b)
+{
+    return bam_read_record(fp, b, NULL);
 }
 
 int bam_write1(BGZF *fp, const bam1_t *b)
@@ -1018,6 +1063,17 @@ int bam_set_qname(bam1_t *rec, const char *qname)
  *** BAM indexing ***
  ********************/
 
+static inline int check_bam_ids(const sam_hdr_t *h, const bam1_t *b, int ret) {
+    if (h && ret >= 0) {
+        if (b->core.tid  >= h->n_targets || b->core.tid  < -1 ||
+            b->core.mtid >= h->n_targets || b->core.mtid < -1) {
+            errno = ERANGE;
+            return -3;
+        }
+    }
+    return ret;
+}
+
 static hts_idx_t *sam_index(htsFile *fp, int min_shift)
 {
     int n_lvls, i, fmt, ret;
@@ -1038,10 +1094,20 @@ static hts_idx_t *sam_index(htsFile *fp, int min_shift)
     } else min_shift = 14, n_lvls = 5, fmt = HTS_FMT_BAI;
     idx = hts_idx_init(h->n_targets, fmt, bgzf_tell(fp->fp.bgzf), min_shift, n_lvls);
     b = bam_init1();
-    while ((ret = sam_read1(fp, h, b)) >= 0) {
-        ret = hts_idx_push(idx, b->core.tid, b->core.pos, bam_endpos(b), bgzf_tell(fp->fp.bgzf), !(b->core.flag&BAM_FUNMAP));
+    int index_only = fp->format.format == bam && !fp->filter;
+    index_record_t row;
+    for (;;) {
+        if (index_only) {
+            ret = bam_read_record(fp->fp.bgzf, b, &row);
+            if ((ret = check_bam_ids(h, b, ret)) < 0) break;
+        } else {
+            if ((ret = sam_read1(fp, h, b)) < 0) break;
+            row.qname = bam_get_qname(b);
+            row.end = bam_endpos(b);
+        }
+        ret = hts_idx_push(idx, b->core.tid, b->core.pos, row.end, bgzf_tell(fp->fp.bgzf), !(b->core.flag&BAM_FUNMAP));
         if (ret < 0) { // unsorted or doesn't fit
-            hts_log_error("Read '%s' with ref_name='%s', ref_length=%"PRIhts_pos", flags=%d, pos=%"PRIhts_pos" cannot be indexed", bam_get_qname(b), sam_hdr_tid2name(h, b->core.tid), sam_hdr_tid2len(h, b->core.tid), b->core.flag, b->core.pos+1);
+            hts_log_error("Read '%s' with ref_name='%s', ref_length=%"PRIhts_pos", flags=%d, pos=%"PRIhts_pos" cannot be indexed", row.qname, sam_hdr_tid2name(h, b->core.tid), sam_hdr_tid2len(h, b->core.tid), b->core.flag, b->core.pos+1);
             goto err;
         }
     }
@@ -1228,6 +1294,8 @@ static const char *bam_get_library(const bam_hdr_t *h, const bam1_t *b)
 typedef struct {
     const sam_hdr_t *h;
     const bam1_t *b;
+    uint8_t *first_aux;
+    int prefetched;
 } hb_pair;
 
 // Looks up variable names in str and replaces them with their value.
@@ -1507,7 +1575,8 @@ static int bam_sym_lookup(void *data, char *str, char **end,
             /* aux tags */
             *end = str+4;
 
-            uint8_t *aux = bam_aux_get(b, str+1);
+            uint8_t *aux = hb->prefetched ? hb->first_aux : bam_aux_get(b, str+1);
+            hb->prefetched = 0;
             if (aux) {
                 // we define the truth of a tag to be its presence, even if 0.
                 res->is_true = 1;
@@ -1563,7 +1632,22 @@ static int bam_sym_lookup(void *data, char *str, char **end,
 // Returns 1 when accepted by the filter, 0 if not, -1 on error.
 int sam_passes_filter(const sam_hdr_t *h, const bam1_t *b, hts_filter_t *filt)
 {
-    hb_pair hb = {h, b};
+    hb_pair hb = {h, b, NULL, 0};
+    const struct hts_tag_eq *eq = hts_filter_tag_eq(filt);
+    if (eq) {
+        uint8_t *aux = bam_aux_get(b, eq->tag);
+        if (!aux && errno == ENOENT) return eq->allow_missing;
+        if (aux) {
+            switch (*aux) {
+            case 'c': case 'C': case 's': case 'S': case 'i': case 'I':
+                return bam_aux2i(aux) == eq->value;
+            }
+        }
+        // Other types and diagnostics still use the normal expression
+        // semantics. Consume the first lookup exactly once, including errors.
+        hb.first_aux = aux;
+        hb.prefetched = 1;
+    }
     hts_expr_val_t res = HTS_EXPR_VAL_INIT;
     if (hts_filter_eval2(filt, &hb, bam_sym_lookup, &res)) {
         hts_log_error("Couldn't process filter expression");
@@ -4151,15 +4235,7 @@ static int fastq_parse1(htsFile *fp, bam1_t *b) {
 
 // Internal component of sam_read1 below
 static inline int sam_read1_bam(htsFile *fp, sam_hdr_t *h, bam1_t *b) {
-    int ret = bam_read1(fp->fp.bgzf, b);
-    if (h && ret >= 0) {
-        if (b->core.tid  >= h->n_targets || b->core.tid  < -1 ||
-            b->core.mtid >= h->n_targets || b->core.mtid < -1) {
-            errno = ERANGE;
-            return -3;
-        }
-    }
-    return ret;
+    return check_bam_ids(h, b, bam_read1(fp->fp.bgzf, b));
 }
 
 // Internal component of sam_read1 below

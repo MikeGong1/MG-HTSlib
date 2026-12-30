@@ -36,11 +36,13 @@
 #include <inttypes.h>
 #include <sys/stat.h>
 #include <sys/time.h>
-#include "htslib/bgzf.h"
+#include "bgzf_internal.h"
 #include "htslib/hts.h"
 #include "htslib/hts_alloc.h"
 #include "htslib/hts_defs.h"
 #include "htslib/hfile.h"
+#include "htslib/tbx.h"
+#include "hts_internal.h"
 
 #ifdef _WIN32
 #  define WIN32_LEAN_AND_MEAN
@@ -58,6 +60,19 @@ error(const char *format, ...)
     vfprintf(stderr, format, ap);
     va_end(ap);
     exit(EXIT_FAILURE);
+}
+
+// bgzip supplies whole blocks or the final partial block here. Resolve
+// the compressed offset before passing the bytes to the TBI builder.
+static int write_chunk(BGZF *fp, char *buf, int n, struct tbx_writer *w)
+{
+    if (bgzf_write(fp, buf, n) < 0) return -1;
+    if (w->tbx && n) {
+        if (bgzf_flush(fp) < 0) return -1;
+        if (tbx_writer_block(w, buf, n, bgzf_tell(fp)) < 0)
+            error("[bgzip] Cannot index input as tabix data\n");
+    }
+    return 0;
 }
 
 static int ask_yn(void)
@@ -212,6 +227,7 @@ static int bgzip_main_usage(FILE *fp, int status)
     fprintf(fp, "   -r, --reindex              (re)index compressed file\n");
     fprintf(fp, "   -s, --size INT             decompress INT bytes (uncompressed size)\n");
     fprintf(fp, "   -t, --test                 test integrity of compressed file\n");
+    fprintf(fp, "       --tabix bed|vcf         also build a TBI (-o NEW.gz, one input, one thread)\n");
     fprintf(fp, "       --binary               Don't align blocks with text lines\n");
     fprintf(fp, "   -@, --threads INT          number of compression threads to use [1]\n");
     return status;
@@ -226,6 +242,9 @@ int main(int argc, char **argv)
     struct stat filestat;
     char *statfilename = NULL;
     char *index_fname = NULL, *write_fname = NULL;
+    const tbx_conf_t *preset = NULL;
+    struct tbx_writer tbi = {0};
+    kstring_t tbi_path = KS_INITIALIZE;
     int threads = 1, isstdin = 0, usedstdout = 0, ret = 0, exp_out_open = 0, f_dst = -1;
 
     static const struct option loptions[] =
@@ -246,6 +265,7 @@ int main(int argc, char **argv)
         {"version", no_argument, NULL, 1},
         {"keep", no_argument, NULL, 'k'},
         {"binary", no_argument, NULL, 2},
+        {"tabix", required_argument, NULL, 3},
         {"output", required_argument, NULL, 'o'},
         {NULL, 0, NULL, 0}
     };
@@ -273,6 +293,11 @@ int main(int argc, char **argv)
 "Copyright (C) 2026 Genome Research Ltd.\n", hts_version());
             return EXIT_SUCCESS;
         case  2:  binary = 1; break;
+        case 3:
+            if (strcmp(optarg, "bed") == 0) preset = &tbx_conf_bed;
+            else if (strcmp(optarg, "vcf") == 0) preset = &tbx_conf_vcf;
+            else error("[bgzip] --tabix requires bed or vcf\n");
+            break;
         case 'h': return bgzip_main_usage(stdout, EXIT_SUCCESS);
         case '?': return bgzip_main_usage(stderr, EXIT_FAILURE);
         }
@@ -311,6 +336,23 @@ int main(int argc, char **argv)
         }
     }
 
+    if (preset) {
+        if (!compress || rebgzip || index || index_fname || threads != 1 ||
+            !write_fname || argc-optind > 1)
+            error("[bgzip] --tabix requires -o NEW.gz, one input and one thread, without .gzi options\n");
+        // Do not pair a new data file with an old tabix or CSI index.
+        if (ksprintf(&tbi_path, "%s.csi", write_fname) < 0)
+            error("[bgzip] Out of memory\n");
+        if (stat(tbi_path.s, &filestat) == 0 || errno != ENOENT)
+            error("[bgzip] Cannot use output with an existing CSI index\n");
+        memcpy(tbi_path.s + tbi_path.l - 3, "tbi", 3);
+        if (stat(tbi_path.s, &filestat) == 0 || errno != ENOENT)
+            error("[bgzip] Cannot use output with an existing TBI index\n");
+        tbi.tbx = calloc(1, sizeof(tbx_t));
+        if (!tbi.tbx) error("[bgzip] Out of memory\n");
+        tbi.tbx->conf = *preset;
+    }
+
     do {
         isstdin = optind >= argc ? 1 : !strcmp("-", argv[optind]);          //using stdin or not?
         /* when a named output file is not used, stdout is in use when explicitly
@@ -343,7 +385,7 @@ int main(int argc, char **argv)
 
             if (write_fname) {
                 if (!exp_out_open) {  // only open this file once for writing, close at the end
-                    if ((fp = bgzf_open(write_fname, out_mode)) == NULL) {
+                    if ((fp = bgzf_open(write_fname, preset ? out_mode_exclusive : out_mode)) == NULL) {
                         fprintf(stderr, "[bgzip] can't create %s: %s\n", write_fname, strerror(errno));
                         return 1;
                     } else {
@@ -443,7 +485,7 @@ int main(int argc, char **argv)
                 if (binary || !textual) {
                     // Binary data, either detected or explicit
                     while ((c = hread(f_src, buffer, WINDOW_SIZE)) > 0)
-                        if (bgzf_write(fp, buffer, c) < 0)
+                        if (write_chunk(fp, buffer, c, &tbi) < 0)
                             error("Could not write %d bytes: Error %d\n",
                                 c, fp->errcode);
                     if (c < 0)
@@ -461,8 +503,9 @@ int main(int argc, char **argv)
                             int last_start = 0;
                             n = 0;
                             while (n < c2) {
-                                if (buffer[n++] != '\n')
-                                    continue;
+                                const char *e = memchr(buffer+n, '\n', c2-n);
+                                if (!e) break;
+                                n = e - buffer + 1;
 
                                 last_start = n;
                                 if (n < c2 &&
@@ -482,6 +525,9 @@ int main(int argc, char **argv)
                         } else {
                             // Scan backwards to find the last newline.
                             n += c; // c read plus previous n overflow
+                            // Skip long spans of wide rows with a bulk search.
+                            while (n >= 512 && !memchr(buffer+n-512, '\n', 512))
+                                n -= 512;
                             while (--n >= 0 && ((char *)buffer)[n] != '\n')
                                 ;
 
@@ -495,7 +541,7 @@ int main(int argc, char **argv)
 
                         // Pos n is either at the end of the buffer with flush==0,
                         // or the first byte after a newline and a flush point.
-                        if (bgzf_write(fp, buffer, n) < 0)
+                        if (write_chunk(fp, buffer, n, &tbi) < 0)
                             error("Could not write %d bytes: Error %d\n",
                                 n, fp->errcode);
                         if (flush)
@@ -514,7 +560,7 @@ int main(int argc, char **argv)
                               input_name, strerror(errno));
 
                     // Trailing data.
-                    if (bgzf_write(fp, buffer, n) < 0)
+                    if (write_chunk(fp, buffer, n, &tbi) < 0)
                         error("Could not write %d bytes: Error %d\n",
                             n, fp->errcode);
                 }
@@ -574,14 +620,10 @@ int main(int argc, char **argv)
                 if ( !fp ) error("[bgzip] Could not read from stdin: %s\n", strerror(errno));
             }
 
-            buffer = malloc(BGZF_BLOCK_SIZE);
-            if (!buffer)
-                error("[bgzip] Couldn't allocate read buffer\n");
             if (bgzf_index_build_init(fp) < 0)
                 error("[bgzip] Couldn't allocate index structure\n");
             int ret;
-            while ( (ret=bgzf_read(fp, buffer, BGZF_BLOCK_SIZE))>0 ) ;
-            free(buffer);
+            while ( (ret=bgzf_read_discard(fp, BGZF_BLOCK_SIZE))>0 ) ;
             if ( ret<0 ) error("Is the file gzipped or bgzipped? The latter is required for indexing.\n");
 
             if ( index_fname ) {
@@ -700,8 +742,8 @@ int main(int argc, char **argv)
                 }
             }
 
-            buffer = malloc(WINDOW_SIZE);
-            if (!buffer)
+            buffer = test ? NULL : malloc(WINDOW_SIZE);
+            if (!test && !buffer)
                 error("[bgzip] Couldn't allocate read buffer\n");
             if ( start>0 )
             {
@@ -727,8 +769,9 @@ int main(int argc, char **argv)
     #endif
             long start_reg = start, end_reg = end;
             while (1) {
-                if (end < 0) c = bgzf_read(fp, buffer, WINDOW_SIZE);
-                else c = bgzf_read(fp, buffer, (end - start > WINDOW_SIZE)? WINDOW_SIZE:(end - start));
+                size_t len = end < 0 || end - start > WINDOW_SIZE
+                    ? WINDOW_SIZE : end - start;
+                c = test ? bgzf_read_discard(fp, len) : bgzf_read(fp, buffer, len);
                 if (c == 0) break;
                 if (c < 0) error("Error %d in block starting at offset %" PRId64 "(%" PRIX64 ")\n", fp->errcode, fp->block_address, fp->block_address);
                 start += c;
@@ -789,6 +832,13 @@ int main(int argc, char **argv)
 
             if (bgzf_close(fp) < 0)
                 error("Output close failed\n");
+            if (preset) {
+                int failed = tbx_writer_finish(&tbi, tbi_path.s);
+                tbx_destroy(tbi.tbx);
+                free(tbi.tail.s);
+                free(tbi_path.s);
+                if (failed < 0) error("[bgzip] Failed to build TBI for %s\n", write_fname);
+            }
         } else {
             close(f_dst);
         }

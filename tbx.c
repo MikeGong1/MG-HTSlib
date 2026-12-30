@@ -95,13 +95,35 @@ int tbx_name2id(tbx_t *tbx, const char *ss)
     return get_tid(tbx, ss, 0);
 }
 
+// Keep base-0 conversion (including octal), whitespace, signs and
+// overflow handling for fields outside the common decimal case.
+static inline int64_t tbx_coord(const char *p, char **end)
+{
+    if (*p >= '1' && *p <= '9') {
+        int failed = 0;
+        int64_t n = hts_str2uint(p, end, 63, &failed);
+        if (!failed) return n;
+    }
+    return strtoll(p, end, 0);
+}
+
 int tbx_parse1(const tbx_conf_t *conf, size_t len, char *line, tbx_intv_t *intv)
 {
     size_t i, b = 0;
     int id = 1, getlen = 0, alcnt = 0, use_svlen = 0, lenpos = -1;
+    // The last column that can affect the result.  Scanning stops once it
+    // has been seen, so trailing columns (e.g. the samples of a large VCF)
+    // are not examined at all.
+    int last_col = conf->sc > conf->bc ? conf->sc : conf->bc;
     char *s, *t;
     uint8_t svlenals[8192];
     int64_t reflen = 0, svlen = 0, fmtlen = 0, tmp = 0;
+
+    if (conf->ec > last_col) last_col = conf->ec;
+    if ((conf->preset&0xffff) == TBX_VCF && last_col < 8)
+        last_col = 8;  // INFO
+    else if ((conf->preset&0xffff) == TBX_SAM && last_col < 6)
+        last_col = 6;  // CIGAR
 
     intv->ss = intv->se = 0; intv->beg = intv->end = -1;
     for (i = 0; i <= len; ++i) {
@@ -130,7 +152,7 @@ int tbx_parse1(const tbx_conf_t *conf, size_t len, char *line, tbx_intv_t *intv)
                         s = t + 1;
                     }
                 } else {
-                    intv->beg = strtoll(line + b, &s, 0);
+                    intv->beg = tbx_coord(line + b, &s);
 
                     if (conf->bc <= conf->ec) // don't overwrite an already set end point
                         intv->end = intv->beg;
@@ -153,7 +175,7 @@ int tbx_parse1(const tbx_conf_t *conf, size_t len, char *line, tbx_intv_t *intv)
                 if ((conf->preset&0xffff) == TBX_GENERIC) {
                     if (id == conf->ec)
                     {
-                        intv->end = strtoll(line + b, &s, 0);
+                        intv->end = tbx_coord(line + b, &s);
                         if ( s==line+b ) return -1; // expected int
                     }
                 } else if ((conf->preset&0xffff) == TBX_SAM) {
@@ -174,7 +196,10 @@ int tbx_parse1(const tbx_conf_t *conf, size_t len, char *line, tbx_intv_t *intv)
                         if (b < i) intv->end = intv->beg + (i - b);
                         ++alcnt;
                         reflen = i - b;
-                    } if (id == 5) {    //alt allele
+                    }
+                    // Only symbolic ALTs may use FORMAT/LEN or make SVLEN
+                    // exceed 1. Preserve the original empty-REF behaviour.
+                    if (id == 5 && (!reflen || memchr(line + b, '<', i - b))) {
                         int lastbyte = 0, c = line[i];
                         svlenals[lastbyte] = 0;
                         line[i] = 0;
@@ -206,14 +231,14 @@ int tbx_parse1(const tbx_conf_t *conf, size_t len, char *line, tbx_intv_t *intv)
                     } else if (id == 8) { //INFO, look for "END=" / "SVLEN"
                         int c = line[i], d = 1;
                         line[i] = 0;
-                        s = strstr(line + b, "END=");
+                        s = i - b >= 4 ? strstr(line + b, "END=") : NULL;
                         if (s == line + b) s += 4;
                         else if (s) {
                             s = strstr(line + b, ";END=");
                             if (s) s += 5;
                         }
                         if (s && *s != '.') {
-                            long long end = strtoll(s, &s, 0);
+                            long long end = tbx_coord(s, &s);
                             if (end <= intv->beg) {
                                 static int reported = 0;
                                 if (!reported) {
@@ -230,15 +255,20 @@ int tbx_parse1(const tbx_conf_t *conf, size_t len, char *line, tbx_intv_t *intv)
                                 intv->end = end;
                             }
                         }
-                        s = strstr(line + b, "SVLEN=");
-                        if (s == line + b) s += 6;  //at start of info
-                        else if (s) {               //not at the start
-                            s = strstr(line + b, ";SVLEN=");
-                            if (s) s += 7;
+                        // Without a symbolic allele, 1.25 still uses a unit
+                        // length for SVLEN if REF is empty.
+                        s = NULL;
+                        if (use_svlen || !reflen) {
+                            s = strstr(line + b, "SVLEN=");
+                            if (s == line + b) s += 6;  //at start of info
+                            else if (s) {               //not at the start
+                                s = strstr(line + b, ";SVLEN=");
+                                if (s) s += 7;
+                            }
                         }
                         while (s && d < alcnt) {
                             t = strchr(s, ',');
-                            if ((use_svlen) && (svlenals[d >> 3] & (1 << (d & 7)))) {
+                            if (use_svlen && (svlenals[d >> 3] & (1 << (d & 7)))) {
                                 // <DEL> symbolic allele
                                 tmp = atoll(s);
                                 tmp = tmp < 0 ? llabs(tmp) : tmp;
@@ -299,6 +329,10 @@ int tbx_parse1(const tbx_conf_t *conf, size_t len, char *line, tbx_intv_t *intv)
             }
             b = i + 1;  //beginning if current field
             ++id;
+            // Nothing past last_col can change the result, unless a gVCF
+            // <*>/<NON_REF> allele means the FORMAT LEN field must be checked
+            if (id > last_col
+                && !((conf->preset&0xffff) == TBX_VCF && getlen)) break;
         }
     }
     if ((conf->preset&0xffff) == TBX_VCF) {
@@ -443,8 +477,64 @@ static int tbx_set_meta(tbx_t *tbx)
         l += x;
     }
     free(name);
-    hts_idx_set_meta(tbx->idx, l, meta, 0);
+    return hts_idx_set_meta(tbx->idx, l, meta, 0);
+}
+
+// The caller hands us a complete BGZF block after compression. A line
+// ending on its last byte points at the *next* block, just as bgzf_getline
+// does. Keep the text untouched until it has been written.
+static int writer_line(struct tbx_writer *w, char *s, size_t len, uint64_t end)
+{
+    tbx_t *tbx = w->tbx;
+    if (len && s[len-1] == '\r') --len;
+    s[len] = 0;
+    if (s[0] != tbx->conf.meta_char) {
+        if (!tbx->idx) {
+            tbx->idx = hts_idx_init(0, HTS_FMT_TBI, w->last, 14, 5);
+            if (!tbx->idx) return -1;
+        }
+        kstring_t line = {len, len+1, s};
+        tbx_intv_t v;
+        if (get_intv(tbx, &line, &v, 1) < 0 ||
+            hts_idx_push(tbx->idx, v.tid, v.beg, v.end, end, 1) < 0)
+            return -1;
+    }
+    w->last = end;
     return 0;
+}
+
+int tbx_writer_block(struct tbx_writer *w, char *buf, size_t len, uint64_t next)
+{
+    char *s = buf, *nl;
+    while ((nl = memchr(s, '\n', buf+len-s)) != NULL) {
+        uint64_t offset = nl+1 == buf+len ? next : w->block + (nl+1-buf);
+        if (w->tail.l) {
+            if (kputsn(s, nl-s, &w->tail) < 0 ||
+                writer_line(w, w->tail.s, w->tail.l, offset) < 0)
+                return -1;
+            w->tail.l = 0;
+        } else if (writer_line(w, s, nl-s, offset) < 0) {
+            return -1;
+        }
+        s = nl+1;
+    }
+    w->block = next;
+    return s != buf+len && kputsn(s, buf+len-s, &w->tail) < 0 ? -1 : 0;
+}
+
+int tbx_writer_finish(struct tbx_writer *w, const char *name)
+{
+    tbx_t *tbx = w->tbx;
+    if (w->tail.l && writer_line(w, w->tail.s, w->tail.l, w->block) < 0)
+        return -1;
+    if (!tbx->idx) tbx->idx = hts_idx_init(0, HTS_FMT_TBI, w->last, 14, 5);
+    if (!tbx->dict) tbx->dict = kh_init(s2i);
+    if (!tbx->idx || !tbx->dict || hts_idx_finish(tbx->idx, w->block) < 0 ||
+        tbx_set_meta(tbx) < 0) return -1;
+    BGZF *idx = bgzf_open(name, "wx");
+    if (!idx) return -1;
+    int ret = hts_idx_write_out(tbx->idx, idx, HTS_FMT_TBI);
+    return bgzf_close(idx) < 0 ? -1 : ret;
 }
 
 // Minimal effort parser to extract reference length out of VCF header line

@@ -41,6 +41,7 @@ DEALINGS IN THE SOFTWARE.  */
 #include "htslib/hts_alloc.h"
 #include "htslib/hts_log.h"
 #include "textutils_internal.h"
+#include "hts_internal.h"
 
 // Could also cache hts_expr_val_t stack here for kstring reuse?
 #define MAX_REGEX 10
@@ -49,6 +50,7 @@ struct hts_filter_t {
     int parsed;
     int curr_regex, max_regex;
     regex_t preg[MAX_REGEX];
+    struct hts_tag_eq tag_eq;
     int depth;
 };
 
@@ -928,6 +930,46 @@ static int expression(hts_filter_t *filt, void *data, hts_expr_sym_func *fn,
     return ret;
 }
 
+// Prepare the two common SAM tests "[xx] == N" and
+// "!exists([xx]) || [xx] == N" once. Only nonnegative decimal
+// literals of up to ten digits are exact here and in hts_str2dbl.
+// The general expression API may have stateful callbacks; this hint
+// is only used by sam_passes_filter on integer or absent BAM tags.
+static void prepare_tag_eq(hts_filter_t *f)
+{
+    char *s = ws(f->str), *first = NULL;
+    if (!strncmp(s, "!exists(", 8)) {
+        first = s = ws(s+8);
+        if (*s != '[' || !s[1] || !s[2] || s[3] != ']') return;
+        s = ws(s+4);
+        if (*s != ')') return;
+        s = ws(s+1);
+        if (strncmp(s, "||", 2)) return;
+        s = ws(s+2);
+    }
+    if (*s != '[' || !s[1] || !s[2] || s[3] != ']') return;
+    if (first && memcmp(first, s, 4)) return;
+    const char *tag = s + 1;
+    s = ws(s + 4);
+    if (strncmp(s, "==", 2)) return;
+    s = ws(s + 2);
+    const char *beg = s;
+    int64_t value = 0;
+    while (*s >= '0' && *s <= '9') {
+        if (s-beg == 10) return;
+        value = 10 * value + (*s++ - '0');
+    }
+    if (s == beg || *ws(s)) return;
+    f->tag_eq.value = value;
+    f->tag_eq.allow_missing = first != NULL;
+    memcpy(f->tag_eq.tag, tag, 2);
+}
+
+const struct hts_tag_eq *hts_filter_tag_eq(const hts_filter_t *f)
+{
+    return f->tag_eq.tag[0] ? &f->tag_eq : NULL;
+}
+
 hts_filter_t *hts_filter_init(const char *str) {
     hts_filter_t *f = calloc(1, sizeof(*f));
     if (!f) return NULL;
@@ -939,6 +981,7 @@ hts_filter_t *hts_filter_init(const char *str) {
         return NULL;
     }
     memcpy(f->str, str, len + 1);
+    prepare_tag_eq(f);
     return f;
 }
 

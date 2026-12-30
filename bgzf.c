@@ -434,6 +434,7 @@ static BGZF *bgzf_read_init(hFILE *hfpr, const char *filename)
         return NULL;
     }
     fp->cache->last_pos = 0;
+    fp->cache->loaded = NULL;
     fp->cache->private_data = NULL;
     fp->cache->private_data_cleanup = (bgzf_private_data_cleanup_func *) NULL;
     return fp;
@@ -461,6 +462,7 @@ static BGZF *bgzf_write_init(const char *mode)
         goto mem_fail;
     fp->cache->h = NULL;
     fp->cache->last_pos = 0;
+    fp->cache->loaded = NULL;
     fp->cache->private_data = NULL;
     fp->cache->private_data_cleanup = (bgzf_private_data_cleanup_func *) NULL;
 
@@ -944,7 +946,12 @@ static int load_block_from_cache(BGZF *fp, int64_t block_address)
     if (fp->block_length != 0) fp->block_offset = 0;
     fp->block_address = block_address;
     fp->block_length = p->size;
-    memcpy(fp->uncompressed_block, p->block, p->size);
+    // Repeated interval seeks can return to the block still in memory.
+    // Preserve both file seeks and all virtual offset updates.
+    if (fp->cache->loaded != p->block) {
+        memcpy(fp->uncompressed_block, p->block, p->size);
+        if (!fp->mt) fp->cache->loaded = p->block;
+    }
     if ( hseek(fp->fp, p->end_offset, SEEK_SET) < 0 )
     {
         // todo: move the error up
@@ -999,6 +1006,7 @@ static void cache_block(BGZF *fp, int size)
     p->end_offset = fp->block_address + size;
     p->block = block;
     memcpy(p->block, fp->uncompressed_block, p->size);
+    fp->cache->loaded = p->block;
 }
 
 /*
@@ -1162,6 +1170,8 @@ int bgzf_read_block(BGZF *fp)
     }
     if (fp->cache_size && load_block_from_cache(fp, block_address)) return 0;
 
+    // The next read may overwrite the buffer or recycle the cache entry.
+    fp->cache->loaded = NULL;
     // loop to skip empty bgzf blocks
     while (1)
     {
@@ -1262,7 +1272,11 @@ int bgzf_read_block(BGZF *fp)
     return 0;
 }
 
-ssize_t bgzf_read(BGZF *fp, void *data, size_t length)
+// Specialise the two callers so normal reads do not test discard per block.
+#if HTS_COMPILER_HAS(__always_inline__) || HTS_GCC_AT_LEAST(4,0)
+__attribute__((always_inline))
+#endif
+static inline ssize_t read_bytes(BGZF *fp, void *data, size_t length, int discard)
 {
     ssize_t bytes_read = 0;
     uint8_t *output = (uint8_t*)data;
@@ -1274,7 +1288,9 @@ ssize_t bgzf_read(BGZF *fp, void *data, size_t length)
         if (available <= 0) {
             int ret = bgzf_read_block(fp);
             if (ret != 0) {
-                hts_log_error("Read block operation failed with error %d after %zd of %zu bytes", fp->errcode, bytes_read, length);
+                hts_log(HTS_LOG_ERROR, "bgzf_read",
+                        "Read block operation failed with error %d after %zd of %zu bytes",
+                        fp->errcode, bytes_read, length);
                 fp->errcode |= BGZF_ERR_ZLIB;
                 return -1;
             }
@@ -1289,17 +1305,22 @@ ssize_t bgzf_read(BGZF *fp, void *data, size_t length)
                 continue;
             } else if (available < 0) {
                 // Block offset was set to an invalid coordinate
-                hts_log_error("BGZF block offset %d set beyond block size %d",
-                              fp->block_offset, fp->block_length);
+                hts_log(HTS_LOG_ERROR, "bgzf_read",
+                        "BGZF block offset %d set beyond block size %d",
+                        fp->block_offset, fp->block_length);
                 fp->errcode |= BGZF_ERR_MISUSE;
                 return -1;
             }
         }
         copy_length = length - bytes_read < available? length - bytes_read : available;
-        buffer = (uint8_t*)fp->uncompressed_block;
-        memcpy(output, buffer + fp->block_offset, copy_length);
+        // bgzip -r and -t need complete block decoding and CRC checks,
+        // but do not consume the uncompressed bytes.
+        if (!discard) {
+            buffer = (uint8_t*)fp->uncompressed_block;
+            memcpy(output, buffer + fp->block_offset, copy_length);
+        }
         fp->block_offset += copy_length;
-        output += copy_length;
+        if (!discard) output += copy_length;
         bytes_read += copy_length;
 
         // For raw gzip streams this avoids short reads.
@@ -1312,6 +1333,16 @@ ssize_t bgzf_read(BGZF *fp, void *data, size_t length)
     fp->uncompressed_address += bytes_read;
 
     return bytes_read;
+}
+
+ssize_t bgzf_read(BGZF *fp, void *data, size_t length)
+{
+    return read_bytes(fp, data, length, 0);
+}
+
+ssize_t bgzf_read_discard(BGZF *fp, size_t length)
+{
+    return read_bytes(fp, NULL, length, 1);
 }
 
 // -1 for EOF, -2 for error, 0-255 for byte.
@@ -1787,6 +1818,7 @@ int bgzf_thread_pool(BGZF *fp, hts_tpool *pool, int qsize) {
     pthread_cond_init(&mt->command_c, NULL);
     mt->flush_pending = 0;
     mt->jobs_pending = 0;
+    fp->cache->loaded = NULL;
     mt->free_block = fp->uncompressed_block; // currently in-use block
     mt->block_address = fp->block_address;
     pthread_create(&mt->io_task, NULL,

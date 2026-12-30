@@ -38,6 +38,13 @@ extern "C" {
 
 struct hFILE;
 
+struct hts_tag_eq {
+    char tag[2];
+    int allow_missing;
+    int64_t value;
+};
+const struct hts_tag_eq *hts_filter_tag_eq(const struct hts_filter_t *f);
+
 struct hts_json_token {
     char type;    ///< Token type
     char *str;    ///< Value as a C string (filled in for all token types)
@@ -80,6 +87,16 @@ char *hts_idx_locatefn(const char *fn, const char *ext);
 void hts_idx_amend_last(hts_idx_t *idx, uint64_t offset);
 
 int hts_idx_fmt(hts_idx_t *idx);
+int hts_idx_write_out(const hts_idx_t *idx, BGZF *fp, int fmt);
+
+// Private bgzip writer. Only unfinished rows span blocks.
+struct tbx_writer {
+    struct tbx_t *tbx;
+    kstring_t tail;
+    uint64_t block, last;
+};
+int tbx_writer_block(struct tbx_writer *w, char *buf, size_t len, uint64_t next);
+int tbx_writer_finish(struct tbx_writer *w, const char *name);
 
 // Internal interface to save on-the-fly indexes.  The index file handle
 // is kept open so hts_close() can close if after writing out the EOF

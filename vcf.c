@@ -118,6 +118,7 @@ typedef struct
     vdict_t dict;   // bcf_hdr_t.dict[0] vdict_t dictionary which keeps bcf_idinfo_t for BCF_HL_FLT,BCF_HL_INFO,BCF_HL_FMT
     hdict_t *gen;   // hdict_t dictionary which keeps bcf_hrec_t* pointers for generic and structured fields
     size_t *key_len;// length of h->id[BCF_DT_ID] strings
+    int m_key_len;  // allocated number of key_len entries
     int version;    //cached version
     uint32_t ref_count; // reference count, low bit indicates bcf_hdr_destroy() has been called
 }
@@ -228,7 +229,7 @@ static int64_t get_rlen(const bcf_hdr_t *h, bcf1_t *v);
  *** VCF header parser ***
  *************************/
 
-static int bcf_hdr_add_sample_len(bcf_hdr_t *h, const char *s, size_t len)
+static int bcf_hdr_add_sample_len(bcf_hdr_t *h, const char *s, size_t len, size_t capacity)
 {
     const char *ss = s;
     while ( *ss && isspace_c(*ss) && ss - s < len) ss++;
@@ -247,12 +248,14 @@ static int bcf_hdr_add_sample_len(bcf_hdr_t *h, const char *s, size_t len)
 
     // Ensure space is available in h->samples
     size_t n = kh_size(d);
-    char **new_samples = hts_realloc_ps(h->samples, sizeof(*h->samples), n, 1);
-    if (!new_samples) {
-        free(sdup);
-        return -1;
+    if (n >= capacity) {
+        char **new_samples = hts_realloc_ps(h->samples, sizeof(*h->samples), n, 1);
+        if (!new_samples) {
+            free(sdup);
+            return -1;
+        }
+        h->samples = new_samples;
     }
-    h->samples = new_samples;
 
     int k = kh_put(vdict, d, sdup, &ret);
     if (ret < 0) {
@@ -279,7 +282,7 @@ int bcf_hdr_add_sample(bcf_hdr_t *h, const char *s)
         // used to trigger bcf_hdr_sync(h);
         return 0;
     }
-    return bcf_hdr_add_sample_len(h, s, strlen(s));
+    return bcf_hdr_add_sample_len(h, s, strlen(s), 0);
 }
 
 int HTS_RESULT_USED bcf_hdr_parse_sample_line(bcf_hdr_t *hdr, const char *str)
@@ -300,25 +303,76 @@ int HTS_RESULT_USED bcf_hdr_parse_sample_line(bcf_hdr_t *hdr, const char *str)
     }
     beg += 8;
 
+    // For a new header the whole sample line is available. Reserve the
+    // pointer array once and avoid rehashing the sample dictionary repeatedly.
+    size_t capacity = 0;
+    if (!hdr->samples && *beg) {
+        size_t n = 1;
+        for (const char *p = beg; *p && *p != '\n'; p++)
+            n += *p == '\t';
+        if (n > 1 && n <= INT_MAX) {
+            vdict_t *d = (vdict_t*)hdr->dict[BCF_DT_SAMPLE];
+            if (kh_resize(vdict, d, n) < 0)
+                return -1;
+            hdr->samples = hts_malloc_p(sizeof(*hdr->samples), n);
+            if (!hdr->samples)
+                return -1;
+            capacity = n;
+        }
+    }
+
     int ret = 0;
     while ( *beg )
     {
         end = beg;
         while ( *end && *end!='\t' && *end!='\n' ) end++;
-        if ( bcf_hdr_add_sample_len(hdr, beg, end-beg) < 0 ) ret = -1;
+        if ( bcf_hdr_add_sample_len(hdr, beg, end-beg, capacity) < 0 ) ret = -1;
         if ( !*end || *end=='\n' || ret<0 ) break;
         beg = end + 1;
     }
     return ret;
 }
 
+// Point h->id[type][] at the entries of dictionary type.  Every entry's id
+// must already be below h->n[type].
+static void bcf_hdr_sync_ids(bcf_hdr_t *h, int type)
+{
+    vdict_t *d = (vdict_t*)h->dict[type];
+    khint_t k;
+    for (k=kh_begin(d); k<kh_end(d); k++)
+    {
+        if (!kh_exist(d,k)) continue;
+        h->id[type][kh_val(d,k).id].key = kh_key(d,k);
+        h->id[type][kh_val(d,k).id].val = &kh_val(d,k);
+    }
+}
+
+// The ID dictionary is searched for every FILTER, INFO and FORMAT key of
+// every VCF record, and collisions there measurably slow parsing.  It holds
+// few keys, so keeping it at most 1/32 full costs little memory; the cap is
+// for headers with thousands of tags.  Contigs and samples are looked up far
+// less often and can be numerous, so khash sizes those dictionaries itself.
+#define BCF_ID_DICT_SPARSITY 32
+#define BCF_ID_DICT_MAX_BUCKETS 16384
+
+static int bcf_hdr_sparsify_id_dict(bcf_hdr_t *h)
+{
+    vdict_t *d = (vdict_t*)h->dict[BCF_DT_ID];
+    khint_t want = kh_size(d) < BCF_ID_DICT_MAX_BUCKETS / BCF_ID_DICT_SPARSITY
+        ? kh_size(d) * BCF_ID_DICT_SPARSITY : BCF_ID_DICT_MAX_BUCKETS;
+    if (kh_n_buckets(d) < want && kh_resize(vdict, d, want) < 0)
+        return -1;
+    return 0;
+}
+
 int bcf_hdr_sync(bcf_hdr_t *h)
 {
     int i;
+    if (bcf_hdr_sparsify_id_dict(h) < 0)
+        return -1;
     for (i = 0; i < 3; i++)
     {
         vdict_t *d = (vdict_t*)h->dict[i];
-        khint_t k;
         if ( h->n[i] < kh_size(d) )
         {
             bcf_idpair_t *new_idpair;
@@ -328,19 +382,15 @@ int bcf_hdr_sync(bcf_hdr_t *h)
             h->n[i] = kh_size(d);
             h->id[i] = new_idpair;
         }
-        for (k=kh_begin(d); k<kh_end(d); k++)
-        {
-            if (!kh_exist(d,k)) continue;
-            h->id[i][kh_val(d,k).id].key = kh_key(d,k);
-            h->id[i][kh_val(d,k).id].val = &kh_val(d,k);
-        }
+        bcf_hdr_sync_ids(h, i);
     }
 
     // Invalidate key length cache
     bcf_hdr_aux_t *aux = get_hdr_aux(h);
-    if (aux && aux->key_len) {
+    if (aux) {
         free(aux->key_len);
         aux->key_len = NULL;
+        aux->m_key_len = 0;
     }
 
     h->dirty = 0;
@@ -1192,7 +1242,22 @@ int bcf_hdr_add_hrec(bcf_hdr_t *hdr, bcf_hrec_t *hrec)
 
     bcf_hrec_check(hrec);   // todo: check return status and propagate errors up
 
+    // A kh_put() rehash moves every entry, leaving hdr->id[] stale until a
+    // bcf_hdr_sync() that callers often skip.  A rehash either grows the
+    // table or, clearing deleted slots, lowers n_occupied; check for both.
+    khint_t buckets[BCF_DT_CTG + 1], occupied[BCF_DT_CTG + 1];
+    int type;
+    for (type = BCF_DT_ID; type <= BCF_DT_CTG; type++) {
+        vdict_t *d = (vdict_t*)hdr->dict[type];
+        buckets[type] = kh_n_buckets(d);
+        occupied[type] = d->n_occupied;
+    }
     res = bcf_hdr_register_hrec(hdr,hrec);
+    for (type = BCF_DT_ID; type <= BCF_DT_CTG; type++) {
+        vdict_t *d = (vdict_t*)hdr->dict[type];
+        if (kh_n_buckets(d) != buckets[type] || d->n_occupied < occupied[type])
+            bcf_hdr_sync_ids(hdr, type);
+    }
     if (res < 0) return -1;
     if ( !res )
     {
@@ -1701,12 +1766,8 @@ bcf_hdr_t *bcf_hdr_init(const char *mode)
     bcf_hdr_t *h;
     h = (bcf_hdr_t*)calloc(1, sizeof(bcf_hdr_t));
     if (!h) return NULL;
-    for (i = 0; i < 3; ++i) {
+    for (i = 0; i < 3; ++i)
         if ((h->dict[i] = kh_init(vdict)) == NULL) goto fail;
-        // Supersize the hash to make collisions very unlikely
-        static int dsize[3] = {16384,16384,2048}; // info, contig, format
-        if (kh_resize(vdict, h->dict[i], dsize[i]) < 0) goto fail;
-    }
 
     bcf_hdr_aux_t *aux = (bcf_hdr_aux_t*)calloc(1,sizeof(bcf_hdr_aux_t));
     if ( !aux ) goto fail;
@@ -3465,6 +3526,20 @@ static int vcf_parse_format_alloc4(kstring_t *s, const bcf_hdr_t *h, bcf1_t *v,
     return 0;
 }
 
+static inline int vcf_short_gt(const char *t)
+{
+    return (t[1] == '/' || t[1] == '|') &&
+        (t[0] == '.' || (unsigned)(t[0] - '0') <= 9) &&
+        (t[2] == '.' || (unsigned)(t[2] - '0') <= 9);
+}
+
+// A diploid call without a phase prefix uses the separator's phase
+// for both alleles, even if one or both are missing.
+static inline uint8_t vcf_gt_digit(char c, unsigned phase)
+{
+    return (c == '.' ? bcf_gt_missing : bcf_gt_unphased(c - '0')) | phase;
+}
+
 // Fill the sample fields
 static int vcf_parse_format_fill5(kstring_t *s, const bcf_hdr_t *h, bcf1_t *v,
                                   const char *p, const char *q, fmt_aux_t *fmt) {
@@ -3516,7 +3591,14 @@ static int vcf_parse_format_fill5(kstring_t *s, const bcf_hdr_t *h, bcf1_t *v,
             }
             else if (htype == BCF_HT_STR) {
                 int l;
-                if (z->is_gt) {
+                if (z->is_gt && z->size == 2 * sizeof(uint32_t) && end - t >= 3 &&
+                    (t[3] == 0 || t[3] == ':') && vcf_short_gt(t)) {
+                    uint32_t *x = (uint32_t *)(z->buf + z->size * (size_t)m);
+                    uint32_t phase = t[1] == '|';
+                    x[0] = vcf_gt_digit(t[0], phase);
+                    x[1] = vcf_gt_digit(t[2], phase);
+                    t += 3;
+                } else if (z->is_gt) {
                     // Genotypes.
                     //([/|])?<val>)([|/]<val>)+... where <val> is [0-9]+ or ".".
                     int32_t is_phased = 0;
@@ -3603,6 +3685,14 @@ static int vcf_parse_format_fill5(kstring_t *s, const bcf_hdr_t *h, bcf1_t *v,
                 for (l = 0;; ++t) {
                     if (*t == '.') {
                         x[l++] = bcf_int32_missing, ++t; // ++t to skip "."
+                    // Short decimal FORMAT scalars need no overflow loop.
+                    // Leave signs, vectors and longer values to hts_str2int.
+                    } else if ((unsigned)(*t-'0') <= 9 && (t[1] == 0 || t[1] == ':')) {
+                        x[l++] = *t++ - '0';
+                    } else if ((unsigned)(*t-'0') <= 9 && (unsigned)(t[1]-'0') <= 9 &&
+                               (t[2] == 0 || t[2] == ':')) {
+                        x[l++] = 10*(t[0]-'0') + (t[1]-'0');
+                        t += 2;
                     } else {
                         int overflow = 0;
                         char *te;
@@ -3798,6 +3888,37 @@ static int vcf_parse_format(kstring_t *s, const bcf_hdr_t *h, bcf1_t *v,
     // get format information from the dictionary
     if (vcf_parse_format_dict2(s, h, v, p, q, fmt) < 0)
         return -1;
+
+    // A GT-only row of simple diploids has no FORMAT arrays to pivot.
+    // Validate every call before changing separators or writing any data.
+    int n = bcf_hdr_nsamples(h);
+    if (v->n_fmt == 1 && fmt[0].is_gt && ((fmt[0].y >> 4) & 0xf) == BCF_HT_STR &&
+        !h->keep_samples && get_hdr_aux(h)->version && n > 0 && n <= 0xffffff &&
+        s->s + s->l - q == 4 * n) {
+        int i;
+        for (i = 0; i < n; i++) {
+            const char *t = q + 4*i + 1;
+            if ((i && t[-1] != '\t') || !vcf_short_gt(t)) break;
+        }
+        if (i == n) {
+            kstring_t *dst = &v->indiv;
+            if (bcf_enc_int1(dst, fmt[0].key) < 0 ||
+                bcf_enc_size(dst, 2, BCF_BT_INT8) < 0 ||
+                ks_expand(dst, 2*n) < 0)
+                return -1;
+            uint8_t *out = (uint8_t *)dst->s + dst->l;
+            for (i = 0; i < n; i++) {
+                char *t = q + 4*i + 1;
+                t[-1] = 0;
+                unsigned phase = t[1] == '|';
+                out[2*i] = vcf_gt_digit(t[0], phase);
+                out[2*i+1] = vcf_gt_digit(t[2], phase);
+            }
+            dst->l += 2*n;
+            v->n_sample = n;
+            return vcf_parse_format_check7(h, v);
+        }
+    }
 
     // FORMAT data is per-sample A:B:C A:B:C A:B:C ... but in memory it is
     // stored as per-type arrays AAA... BBB... CCC...  This is basically
@@ -4421,20 +4542,12 @@ int vcf_format(const bcf_hdr_t *h, const bcf1_t *v, kstring_t *s)
 
     bcf_unpack((bcf1_t*)v, BCF_UN_ALL & ~(BCF_UN_INFO|BCF_UN_FMT));
 
-    // Cache of key lengths so we don't keep repeatedly using them.
-    // This assumes we're not modifying the header between successive calls
-    // to vcf_format, but that would lead to many other forms of breakage
-    // so it feels like a valid assumption to make.
-    //
-    // We cannot just do this in bcf_hdr_sync as some code (eg bcftools
-    // annotate) manipulates the headers directly without calling sync to
-    // refresh the data structures.  So we must do just-in-time length
-    // calculation during writes instead.
+    // Cache key lengths lazily. Callers can add header tags without calling
+    // bcf_hdr_sync(), so grow the cache here and clear newly allocated slots.
     bcf_hdr_aux_t *aux = get_hdr_aux(h);
-    if (!aux->key_len) {
-        if (!(aux->key_len = calloc(h->n[BCF_DT_ID]+1, sizeof(*aux->key_len))))
-            return -1;
-    }
+    if (hts_resize(size_t, h->n[BCF_DT_ID], &aux->m_key_len,
+                   &aux->key_len, HTS_RESIZE_CLEAR) < 0)
+        return -1;
     size_t *key_len = aux->key_len;
 
     kputs(chrom, s); // CHROM
@@ -6483,6 +6596,18 @@ int bcf_format_gt_v2(const bcf_hdr_t *hdr, bcf_fmt_t *fmt, int isample, kstring_
     int ploidy = 1, anyunphased = 0;
     int32_t val0 = 0;
     size_t pos = str ? str->l : 0;
+
+    // A pair of small alleles fits in three characters, unless VCF 4.4
+    // needs an explicit phase prefix. Unsigned bounds exclude sentinels.
+    if (fmt->type == BCF_BT_INT8 && fmt->n == 2) {
+        const uint8_t *p = fmt->p + isample * fmt->size;
+        static const char allele[] = ".0123456789";
+        if (p[0] <= 21 && p[1] <= 21 &&
+            (!((p[0] ^ p[1]) & 1) || !hdr || get_hdr_aux(hdr)->version < VCF44)) {
+            char gt[3] = {allele[p[0] >> 1], "/|"[p[1] & 1], allele[p[1] >> 1]};
+            return kputsn(gt, 3, str) < 0 ? -1 : 0;
+        }
+    }
 
     #define BRANCH(type_t, convert, missing, vector_end) { \
         uint8_t *ptr = fmt->p + isample*fmt->size; \

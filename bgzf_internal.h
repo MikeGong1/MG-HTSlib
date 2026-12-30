@@ -43,6 +43,7 @@ struct bgzf_cache_t {
     unsigned int last_pos;
     void *private_data;
     bgzf_private_data_cleanup_func *private_data_cleanup;
+    const uint8_t *loaded; // cache entry already in uncompressed_block
 };
 
 // Set private data.  cleanup will be called on bgzf_close() or
@@ -68,6 +69,9 @@ static inline void * bgzf_get_private_data(BGZF *fp) {
     assert(fp->cache != NULL);
     return fp->cache->private_data;
 }
+
+// Advance as in bgzf_read without copying decoded bytes out of the block.
+ssize_t bgzf_read_discard(BGZF *fp, size_t length);
 
 // Wrapper for use with hts_itr_regions()
 int bgzf_pseek(void *fp, int64_t offset, int whence);

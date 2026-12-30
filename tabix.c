@@ -204,6 +204,33 @@ static char **parse_regions(char *regions_fname, char **argv, int argc, int *nre
     }
     return regs;
 }
+
+// Adjacent requests often start at the same linear-index offset. Keep
+// the end offset of the contiguous prefix proven not to overlap this
+// request or any later start, without caching records or combining hits.
+typedef struct {
+    kstring_t *line;
+    int tid, stopped;
+    hts_pos_t beg;
+    uint64_t start, next;
+} query_prefix_t;
+
+static int read_prefix(BGZF *fp, void *tbx, void *data, int *tid,
+                       hts_pos_t *beg, hts_pos_t *end)
+{
+    query_prefix_t *p = data;
+    int ret = tbx_readrec(fp, tbx, p->line, tid, beg, end);
+    if (ret >= 0 && !p->stopped) {
+        // A non-positive start may have emitted a coordinate warning.
+        // Keep it, and any overlapping or degenerate interval, visible.
+        if (*tid == p->tid && *beg > 0 && *beg < *end && *end <= p->beg)
+            p->next = bgzf_tell(fp);
+        else
+            p->stopped = 1;
+    }
+    return ret;
+}
+
 static int query_regions(args_t *args, tbx_conf_t *conf, char *fname, char **regs, int nregs)
 {
     int i;
@@ -331,6 +358,7 @@ static int query_regions(args_t *args, tbx_conf_t *conf, char *fname, char **reg
             error_errno("Could not load .tbi/.csi index of %s", fname);
         }
         kstring_t str = {0,0,0};
+        query_prefix_t prefix = { &str, -1, 0, 0, 0, 0 };
         if ( args->print_header )
         {
             int ret;
@@ -374,7 +402,21 @@ static int query_regions(args_t *args, tbx_conf_t *conf, char *fname, char **reg
                     itr = tbx_itr_querys(tbx, regs[i]);
                 }
                 if ( !itr ) continue;
-                while ((ret = tbx_itr_next(fp, tbx, itr, &str)) >= 0)
+                void *record = &str;
+                if (num_itr > 1 && itr->n_off == 1) {
+                    if (itr->tid == prefix.tid && itr->beg >= prefix.beg &&
+                        itr->off[0].u == prefix.start && prefix.next < itr->off[0].v) {
+                        itr->off[0].u = prefix.next;
+                    } else {
+                        prefix.start = prefix.next = itr->off[0].u;
+                    }
+                    prefix.tid = itr->tid;
+                    prefix.beg = itr->beg;
+                    prefix.stopped = 0;
+                    itr->readrec = read_prefix;
+                    record = &prefix;
+                }
+                while ((ret = tbx_itr_next(fp, tbx, itr, record)) >= 0)
                 {
                     if ( reg_idx && !regidx_overlap(reg_idx,seq[itr->curr_tid],itr->curr_beg,itr->curr_end-1, NULL) ) continue;
                     if (!found) {
