@@ -4,9 +4,9 @@ message: |
   Bonfield et al. HTSlib, a C library for reading and writing high-throughput sequencing data. GigaScience, 2021.
   https://doi.org/10.1093/gigascience/giab007
 type: software
-title: "MGHTSlib"
+title: "MG-HTSlib"
 authors:
   - name: "MikeGong1"
-repository-code: "https://github.com/MikeGong1/MGHTSlib"
-commit: "ebe832e7e1b1fce5c6b3caa115ba4eaba4ae8c75"
-url: "https://github.com/MikeGong1/MGHTSlib/tree/ebe832e7e1b1fce5c6b3caa115ba4eaba4ae8c75"
+repository-code: "https://github.com/MikeGong1/MG-HTSlib"
+version: "1.0.0"
+url: "https://github.com/MikeGong1/MG-HTSlib/releases/tag/v1.0.0"
