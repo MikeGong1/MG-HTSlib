@@ -1,70 +1,58 @@
-[![Linux Build Status](https://github.com/samtools/htslib/actions/workflows/linux-build.yml/badge.svg)](https://github.com/samtools/htslib/actions/workflows/linux-build.yml)
-[![macOS Build Status](https://github.com/samtools/htslib/actions/workflows/macos-build.yml/badge.svg)](https://github.com/samtools/htslib/actions/workflows/macos-build.yml)
-[![Windows Build Status](https://github.com/samtools/htslib/actions/workflows/windows-build.yml/badge.svg)](https://github.com/samtools/htslib/actions/workflows/windows-build.yml?query=branch%3Adevelop)
-[![Github All Releases](https://img.shields.io/github/downloads/samtools/htslib/total.svg)](https://github.com/samtools/htslib)
+# MGHTSlib
 
-HTSlib is an implementation of a unified C library for accessing common file
-formats, such as [SAM, CRAM and VCF][1], used for high-throughput sequencing
-data, and is the core library used by [samtools][2] and [bcftools][3].
-HTSlib only depends on [zlib][4].
-It is known to be compatible with gcc, g++ and clang.
+HTSlib 1.25 with faster indexed queries, VCF parsing and BGZF handling. Adds single-pass compression and tabix indexing.
 
-HTSlib implements a generalized BAM index, with file extension `.csi`
-(coordinate-sorted index). The HTSlib file reader first looks for the new index
-and then for the old if the new index is absent.
+This repository builds on [samtools/htslib](https://github.com/samtools/htslib). See the [baseline documentation](https://github.com/MikeGong1/MGHTSlib/blob/20b9f2a85371732a10f4ea285b9708ceb2dd41e2/README.md) and the [MG source revision](https://github.com/MikeGong1/MGHTSlib/tree/ebe832e7e1b1fce5c6b3caa115ba4eaba4ae8c75) for the two code snapshots.
 
-This project also includes the popular tabix indexer, which creates both `.tbi`
-and `.csi` formats, and the bgzip compression utility.
+## What changed
 
-[1]: http://samtools.github.io/hts-specs/
-[2]: http://github.com/samtools/samtools
-[3]: http://samtools.github.io/bcftools/
-[4]: http://zlib.net/
+- [bgzip.c](bgzip.c) — Writes the tabix index during compression when --tabix is selected. This avoids a second read of the compressed output.
+- [tbx.c](tbx.c) — Reduces repeated coordinate parsing for indexed regions. The tabix front end also avoids redundant BGZF seeks.
+- [vcf.c](vcf.c) — Reduces allocations and repeated work in header, integer and genotype parsing. The library also specializes common SAM filtering expressions.
 
-### Building HTSlib
+## Performance and memory
 
-See [INSTALL](INSTALL) for complete details.
-[Release tarballs][download] contain generated files that have not been
-committed to this repository, so building the code from a Git repository
-requires extra steps:
+Unmodified and optimized HTSlib 1.25 with libdeflate 1.27. Six single-core repetitions. Wide BED measurements used Xeon Gold 6330. Five wide VCFs used Xeon Platinum 8358. Times are medians for one file or sums of per-file medians. The two-pass baseline compresses and then indexes. RSS is the highest measured process peak across runs.
 
-```sh
-autoreconf -i  # Build the configure script and install files it uses
-./configure    # Optional but recommended, for choosing extra functionality
+These measurements come from development builds. Unless specified otherwise, elapsed time and peak RSS are medians across runs. A fresh build can differ with the compiler, linked libraries and input. Times are wall-clock seconds. Speedup is baseline time divided by MG time. Peak RSS is in MiB. Negative RSS changes indicate savings.
+
+| Workload | Baseline (s) | MG (s) | Speedup | Baseline RSS | MG RSS | RSS change |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Wide BED, bgzip | 2.274 | 2.175 | 1.05× | 13.36 | 13.35 | -0.075% |
+| Wide BED, TBI only | 0.287 | 0.189 | 1.52× | 5.14 | 5.14 | 0.0% |
+| Wide BED, compress and index | 2.561 | 2.182 | 1.17× | 13.36 | 13.70 | +2.5% |
+| Wide BED, 1,146 point queries | 1.545 | 0.49 | 3.15× | 15.12 | 15.11 | -0.066% |
+| Five VCFs, compress and index | 3.139 | 2.763 | 1.14× | 5.49 | 6.43 | +17.1% |
+| Five VCFs, point queries | 0.99 | 0.347 | 2.85× | 15.37 | 15.14 | -1.5% |
+
+## Result agreement and limits
+
+Checks covered BGZF bytes, tabix indexes, query order and repeated hits, plus VCF and BCF conversion. The one-pass path reduced elapsed time but increased peak RSS in both examples. Boundary tests included duplicate positions, long lines crossing blocks, missing final newlines, bad CRCs and truncated streams.
+
+The upstream HTSlib suite passed 364 of 364 tests. The additional checks included 820,400 tabix parsing cases and 6,300 BGZF seeks.
+
+## Quick start
+
+Run these commands in an environment with the [upstream prerequisites](https://github.com/MikeGong1/MGHTSlib/blob/20b9f2a85371732a10f4ea285b9708ceb2dd41e2/README.md). Replace example paths with your own.
+
+```bash
+git clone --branch mg-optimized https://github.com/MikeGong1/MGHTSlib.git
+cd MGHTSlib
+git submodule update --init --recursive
+autoreconf -i
+./configure
 make
-make install
+./bgzip --tabix bed -o intervals.bed.gz intervals.bed
 ```
 
-[download]: http://www.htslib.org/download/
+[Build and usage notes](MG.md) · [Source changes](https://github.com/MikeGong1/MGHTSlib/compare/20b9f2a85371732a10f4ea285b9708ceb2dd41e2...ebe832e7e1b1fce5c6b3caa115ba4eaba4ae8c75)
 
-### Citing
+## License
 
-Please cite this paper when using HTSlib for your publications.
+See the [upstream license](LICENSE). MITNC applies only to separately licensable original MG contributions, including the new documentation and benchmark commentary. Upstream materials, third-party components, and rights already granted remain governed by their existing terms. See [MIT + NO CLAUDE (MITNC-1.0)](LICENSE-MG.txt) for the exclusion and its scope.
 
-> HTSlib: C library for reading/writing high-throughput sequencing data </br>
-> James K Bonfield, John Marshall, Petr Danecek, Heng Li, Valeriu Ohan, Andrew Whitwham, Thomas Keane, Robert M Davies </br>
-> _GigaScience_, Volume 10, Issue 2, February 2021, giab007, https://doi.org/10.1093/gigascience/giab007
+## Citation
 
-```
-@article{10.1093/gigascience/giab007,
-    author = {Bonfield, James K and Marshall, John and Danecek, Petr and Li, Heng and Ohan, Valeriu and Whitwham, Andrew and Keane, Thomas and Davies, Robert M},
-    title = "{HTSlib: C library for reading/writing high-throughput sequencing data}",
-    journal = {GigaScience},
-    volume = {10},
-    number = {2},
-    year = {2021},
-    month = {02},
-    abstract = "{Since the original publication of the VCF and SAM formats, an explosion of software tools have been created to process these data files. To facilitate this a library was produced out of the original SAMtools implementation, with a focus on performance and robustness. The file formats themselves have become international standards under the jurisdiction of the Global Alliance for Genomics and Health.We present a software library for providing programmatic access to sequencing alignment and variant formats. It was born out of the widely used SAMtools and BCFtools applications. Considerable improvements have been made to the original code plus many new features including newer access protocols, the addition of the CRAM file format, better indexing and iterators, and better use of threading.Since the original Samtools release, performance has been considerably improved, with a BAM read-write loop running 5 times faster and BAM to SAM conversion 13 times faster (both using 16 threads, compared to Samtools 0.1.19). Widespread adoption has seen HTSlib downloaded \\&gt;1 million times from GitHub and conda. The C library has been used directly by an estimated 900 GitHub projects and has been incorporated into Perl, Python, Rust, and R, significantly expanding the number of uses via other languages. HTSlib is open source and is freely available from htslib.org under MIT/BSD license.}",
-    issn = {2047-217X},
-    doi = {10.1093/gigascience/giab007},
-    url = {https://doi.org/10.1093/gigascience/giab007},
-    note = {giab007},
-    eprint = {https://academic.oup.com/gigascience/article-pdf/10/2/giab007/36332285/giab007.pdf},
-}
-```
+Please cite the original method and identify the software revision used in your analysis. For this MG source snapshot, cite [MikeGong1, MGHTSlib (2026), ebe832e7e1b1](https://github.com/MikeGong1/MGHTSlib/tree/ebe832e7e1b1fce5c6b3caa115ba4eaba4ae8c75). [CITATION.cff](CITATION.cff) contains the software citation.
 
-### Support
-
-If you have found a bug or would like a new feature, please report the same in the GitHub [HTSlib](https://github.com/samtools/htslib/issues) issue tracker.
-
-For any security related issue, please send a mail to [samtools@sanger.ac.uk](mailto:samtools@sanger.ac.uk) instead of reporting in the GitHub issue tracker. 
+- [Bonfield et al. HTSlib, a C library for reading and writing high-throughput sequencing data. GigaScience, 2021](https://doi.org/10.1093/gigascience/giab007)

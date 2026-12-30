@@ -1,0 +1,9 @@
+cff-version: 1.2.0
+message: "Please cite this software and the original papers listed in the README."
+type: software
+title: "MGHTSlib"
+authors:
+  - name: "MikeGong1"
+repository-code: "https://github.com/MikeGong1/MGHTSlib"
+commit: "ebe832e7e1b1fce5c6b3caa115ba4eaba4ae8c75"
+url: "https://github.com/MikeGong1/MGHTSlib/tree/ebe832e7e1b1fce5c6b3caa115ba4eaba4ae8c75"
