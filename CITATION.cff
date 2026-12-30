@@ -1,5 +1,8 @@
 cff-version: 1.2.0
-message: "Please cite this software and the original papers listed in the README."
+message: |
+  Please cite this software revision and the original research.
+  Bonfield et al. HTSlib, a C library for reading and writing high-throughput sequencing data. GigaScience, 2021.
+  https://doi.org/10.1093/gigascience/giab007
 type: software
 title: "MGHTSlib"
 authors:
